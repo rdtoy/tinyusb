@@ -215,7 +215,7 @@ TU_FIFO_DEF(_usbh_pending_ctrl_q, CFG_TUH_CONTROL_PENDING_QUEUE_SZ * sizeof(usbh
 typedef struct {
   uint8_t enumerating_daddr;  // device address of the device being enumerated
   uint8_t enum_attempt;       // enumeration attempts used for the current attach
-  uint8_t attach_debouncing_bm;  // bitmask for roothub port attach debouncing
+  uint32_t attach_debouncing_bm;  // bitmask for roothub port attach debouncing
   tuh_bus_info_t dev0_bus;    // bus info for dev0 in enumeration
   usbh_ctrl_xfer_info_t ctrl_xfer_info; // control transfer
   usbh_call_after_t call_after;
@@ -1433,19 +1433,30 @@ bool tuh_bus_info_get(uint8_t daddr, tuh_bus_info_t* bus_info) {
   return true;
 }
 
+// Debounce key for a roothub port. Multiple controllers can share one TinyUSB
+// rhport (PIO-USB roots encode the physical root in hub_port = root_id + 1), so
+// keying only by rhport would collide.
+TU_ATTR_ALWAYS_INLINE static inline uint32_t attach_debounce_mask(uint8_t rhport, uint8_t hub_port) {
+  uint32_t const bit = ((uint32_t) rhport << 4) | (hub_port & 0x0Fu);
+  // Keep the shift well-defined for unusual controller counts; out-of-range
+  // ports simply fall back to no debouncing rather than colliding.
+  return (bit < 32u) ? TU_BIT(bit) : 0u;
+}
+
 TU_ATTR_FAST_FUNC void hcd_event_handler(hcd_event_t const* event, bool in_isr) {
   switch (event->event_id) {
     case HCD_EVENT_DEVICE_ATTACH:
     case HCD_EVENT_DEVICE_REMOVE:
       // Attach debouncing on roothub: skip attach/remove while debouncing delay
       if (event->connection.hub_addr == 0) {
-        if (tu_bit_test(_usbh_data.attach_debouncing_bm, event->rhport)) {
+        uint32_t const mask = attach_debounce_mask(event->rhport, event->connection.hub_port);
+        if (_usbh_data.attach_debouncing_bm & mask) {
           return;
         }
 
         if (event->event_id == HCD_EVENT_DEVICE_ATTACH) {
           // No debouncing, set flag if attach event
-          _usbh_data.attach_debouncing_bm |= TU_BIT(event->rhport);
+          _usbh_data.attach_debouncing_bm |= mask;
         }
       }
       break;
@@ -1673,10 +1684,16 @@ static void remove_device_tree(uint8_t rhport, uint8_t hub_addr, uint8_t hub_por
       usbh_device_t* dev = &_usbh_devices[dev_id];
       uint8_t const daddr = dev_id + 1u;
 
-      // hub_addr = 0 means roothub, hub_port = 0 means all devices of downstream hub
-      if (dev->bus_info.rhport == rhport && dev->connected &&
-          (hub_addr == 0 || dev->bus_info.hub_addr == hub_addr) &&
-          (hub_port == 0 || dev->bus_info.hub_port == hub_port)) {
+      // hub_addr = 0 means roothub:
+      //  - hub_port = 0: all devices on this rhport
+      //  - hub_port != 0: only the direct device on that roothub port
+      // hub_addr != 0 means a downstream hub: hub_port = 0 removes all ports
+      // under that hub, otherwise only the matching downstream port.
+      bool const match = (hub_addr == 0)
+          ? (hub_port == 0 || (dev->bus_info.hub_addr == 0 && dev->bus_info.hub_port == hub_port))
+          : (dev->bus_info.hub_addr == hub_addr && (hub_port == 0 || dev->bus_info.hub_port == hub_port));
+
+      if (dev->bus_info.rhport == rhport && dev->connected && match) {
         TU_LOG_USBH("[%u:%u:%u] unplugged address = %u\r\n", rhport, hub_addr, hub_port, daddr);
 
         #if CFG_TUH_HUB
@@ -1799,7 +1816,7 @@ static void enum_delay_async(uintptr_t state) {
   #endif
       {
         // connected directly to roothub
-        _usbh_data.attach_debouncing_bm &= (uint8_t)~TU_BIT(dev0_bus->rhport); // clear roothub debouncing delay
+        _usbh_data.attach_debouncing_bm &= ~attach_debounce_mask(dev0_bus->rhport, dev0_bus->hub_port); // clear roothub debouncing delay
         if (!hcd_port_connect_status(dev0_bus->rhport)) {
           TU_LOG_USBH("Device unplugged while debouncing\r\n");
           enum_full_complete(false);

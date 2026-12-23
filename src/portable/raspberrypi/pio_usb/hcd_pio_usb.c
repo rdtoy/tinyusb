@@ -37,6 +37,38 @@
 
 static pio_usb_configuration_t pio_host_cfg = PIO_USB_DEFAULT_CONFIG;
 
+// Resolve the Pico-PIO-USB root index for a TinyUSB device. Root-port devices
+// have hub_addr=0 and hub_port=root_id+1 (encoded by the IRQ handler below).
+// Devices behind a hub are resolved by walking the hub chain back to its root.
+static uint8_t pio_root_from_bus(uint8_t rhport, uint8_t dev_addr) {
+  tuh_bus_info_t bus_info;
+  tuh_bus_info_get(dev_addr, &bus_info);
+
+  uint8_t hub_addr = bus_info.hub_addr;
+  uint8_t hub_port = bus_info.hub_port;
+
+  for (uint8_t depth = 0; depth < 8; depth++) {
+    if (hub_addr == 0) {
+      if (hub_port != 0 && hub_port <= PIO_USB_ROOT_PORT_CNT) {
+        return (uint8_t) (hub_port - 1);
+      }
+      break;
+    }
+
+    tuh_bus_info_t parent_info;
+    tuh_bus_info_get(hub_addr, &parent_info);
+    hub_addr = parent_info.hub_addr;
+    hub_port = parent_info.hub_port;
+  }
+
+  return RHPORT_PIO(rhport);
+}
+
+// During enumeration dev0_bus in USBH identifies the root being reset/read.
+static uint8_t pio_root_for_port(uint8_t rhport) {
+  return pio_root_from_bus(rhport, 0);
+}
+
 //--------------------------------------------------------------------+
 // HCD API
 //--------------------------------------------------------------------+
@@ -54,21 +86,28 @@ bool hcd_init(uint8_t rhport, const tusb_rhport_init_t* rh_init) {
   // To run USB SOF interrupt in core1, call this init in core1
   pio_usb_host_init(&pio_host_cfg);
 
+#if defined(PICO_DEFAULT_PIO_USB_ROOT1_DP_PIN) && (PICO_DEFAULT_PIO_USB_ROOT1_DP_PIN >= 0)
+  if (pio_usb_host_add_port((uint8_t) PICO_DEFAULT_PIO_USB_ROOT1_DP_PIN,
+                            pio_host_cfg.pinout) != 0) {
+    return false;
+  }
+#endif
+
   return true;
 }
 
 void hcd_port_reset(uint8_t rhport) {
-  uint8_t const pio_rhport = RHPORT_PIO(rhport);
+  uint8_t const pio_rhport = pio_root_for_port(rhport);
   pio_usb_host_port_reset_start(pio_rhport);
 }
 
 void hcd_port_reset_end(uint8_t rhport) {
-  uint8_t const pio_rhport = RHPORT_PIO(rhport);
+  uint8_t const pio_rhport = pio_root_for_port(rhport);
   pio_usb_host_port_reset_end(pio_rhport);
 }
 
 bool hcd_port_connect_status(uint8_t rhport) {
-  uint8_t const pio_rhport = RHPORT_PIO(rhport);
+  uint8_t const pio_rhport = pio_root_for_port(rhport);
 
   root_port_t *root = PIO_USB_ROOT_PORT(pio_rhport);
   port_pin_status_t line_state = pio_usb_bus_get_line_state(root);
@@ -78,13 +117,13 @@ bool hcd_port_connect_status(uint8_t rhport) {
 
 tusb_speed_t hcd_port_speed_get(uint8_t rhport) {
   // TODO determine link speed
-  uint8_t const pio_rhport = RHPORT_PIO(rhport);
+  uint8_t const pio_rhport = pio_root_for_port(rhport);
   return PIO_USB_ROOT_PORT(pio_rhport)->is_fullspeed ? TUSB_SPEED_FULL : TUSB_SPEED_LOW;
 }
 
 // Close all opened endpoint belong to this device
 void hcd_device_close(uint8_t rhport, uint8_t dev_addr) {
-  uint8_t const pio_rhport = RHPORT_PIO(rhport);
+  uint8_t const pio_rhport = pio_root_from_bus(rhport, dev_addr);
   pio_usb_host_close_device(pio_rhport, dev_addr);
 }
 
@@ -110,27 +149,27 @@ bool hcd_edpt_open(uint8_t rhport, uint8_t dev_addr, tusb_desc_endpoint_t const 
   tuh_bus_info_get(dev_addr, &bus_info);
   bool const need_pre = (bus_info.hub_addr && bus_info.speed == TUSB_SPEED_LOW);
 
-  uint8_t const pio_rhport = RHPORT_PIO(rhport);
+  uint8_t const pio_rhport = pio_root_from_bus(rhport, dev_addr);
   return pio_usb_host_endpoint_open(pio_rhport, dev_addr, (uint8_t const *) desc_ep, need_pre);
 }
 
 bool hcd_edpt_close(uint8_t rhport, uint8_t daddr, uint8_t ep_addr) {
-  uint8_t const pio_rhport = RHPORT_PIO(rhport);
+  uint8_t const pio_rhport = pio_root_from_bus(rhport, daddr);
   return pio_usb_host_endpoint_close(pio_rhport, daddr, ep_addr);
 }
 
 bool hcd_edpt_xfer(uint8_t rhport, uint8_t dev_addr, uint8_t ep_addr, uint8_t *buffer, uint16_t buflen) {
-  uint8_t const pio_rhport = RHPORT_PIO(rhport);
+  uint8_t const pio_rhport = pio_root_from_bus(rhport, dev_addr);
   return pio_usb_host_endpoint_transfer(pio_rhport, dev_addr, ep_addr, buffer, buflen);
 }
 
 bool hcd_edpt_abort_xfer(uint8_t rhport, uint8_t dev_addr, uint8_t ep_addr) {
-  uint8_t const pio_rhport = RHPORT_PIO(rhport);
+  uint8_t const pio_rhport = pio_root_from_bus(rhport, dev_addr);
   return pio_usb_host_endpoint_abort_transfer(pio_rhport, dev_addr, ep_addr);
 }
 
 bool hcd_setup_send(uint8_t rhport, uint8_t dev_addr, uint8_t const setup_packet[8]) {
-  uint8_t const pio_rhport = RHPORT_PIO(rhport);
+  uint8_t const pio_rhport = pio_root_from_bus(rhport, dev_addr);
   return pio_usb_host_send_setup(pio_rhport, dev_addr, setup_packet);
 }
 
@@ -176,7 +215,9 @@ static void __no_inline_not_in_flash_func(handle_endpoint_irq)(root_port_t *rpor
 
 // IRQ Handler
 void __no_inline_not_in_flash_func(pio_usb_host_irq_handler)(uint8_t root_id) {
-  uint8_t const tu_rhport = root_id + 1;
+  // Both PIO-USB roots are exposed through the single TinyUSB PIO rhport (1).
+  // Root identity is carried in connection.hub_port as root_id + 1.
+  uint8_t const tu_rhport = RHPORT_OFFSET;
   root_port_t *rport = PIO_USB_ROOT_PORT(root_id);
   uint32_t const ints = rport->ints;
 
@@ -193,11 +234,21 @@ void __no_inline_not_in_flash_func(pio_usb_host_irq_handler)(uint8_t root_id) {
   }
 
   if ( ints & PIO_USB_INTS_CONNECT_BITS ) {
-    hcd_event_device_attach(tu_rhport, true);
+    hcd_event_t event = { 0 };
+    event.rhport              = tu_rhport;
+    event.event_id            = HCD_EVENT_DEVICE_ATTACH;
+    event.connection.hub_addr = 0;
+    event.connection.hub_port = (uint8_t) (root_id + 1);
+    hcd_event_handler(&event, true);
   }
 
   if ( ints & PIO_USB_INTS_DISCONNECT_BITS ) {
-    hcd_event_device_remove(tu_rhport, true);
+    hcd_event_t event = { 0 };
+    event.rhport              = tu_rhport;
+    event.event_id            = HCD_EVENT_DEVICE_REMOVE;
+    event.connection.hub_addr = 0;
+    event.connection.hub_port = (uint8_t) (root_id + 1);
+    hcd_event_handler(&event, true);
   }
 
   // clear all
